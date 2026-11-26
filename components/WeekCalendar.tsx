@@ -6,6 +6,23 @@ import { formatHHMM } from "@/lib/time";
 import { BlockKind, gapAt, layoutDay, moveBlock, newBlockRange, PaletteItem, placementStart, resizeBlock, WeekBlock } from "@/lib/schedule/week";
 
 const DEFAULT_PX_PER_MIN = 44 / 60; // 44px per hour; expanded view fits 24h to the screen instead
+const MIN_BODY_HEIGHT = 240;
+const MAX_BODY_HEIGHT = 1440 * DEFAULT_PX_PER_MIN; // the whole day; taller would be empty space
+export const MIN_CALENDAR_WIDTH = 520;
+/** How close (px) the pointer must get to the window's bottom edge for a resize to switch to full screen. */
+const FULLSCREEN_EDGE_PX = 8;
+const HEIGHT_KEY = "weekly-planner:v1:calendar-height";
+
+type ResizeMode = "y" | "x" | "xy";
+
+function readStoredHeight(): number | null {
+  try {
+    const v = Number(window.localStorage.getItem(HEIGHT_KEY));
+    return Number.isFinite(v) && v >= MIN_BODY_HEIGHT ? Math.min(v, MAX_BODY_HEIGHT) : null;
+  } catch {
+    return null;
+  }
+}
 const HOURS = Array.from({ length: 24 }, (_, h) => h);
 const EDGE_PX = 7; // grab zone for resizing
 const DRAG_THRESHOLD_PX = 4;
@@ -43,6 +60,13 @@ export interface WeekCalendarProps {
   /** Extra controls shown in the header of the expanded (full-screen) view. */
   expandedToolbar?: ReactNode;
   onExpandedChange?: (expanded: boolean) => void;
+  /**
+   * Horizontal resizing (right edge and corner handles). The parent owns the
+   * width because widening the calendar shrinks its neighbours.
+   */
+  width?: number | null;
+  maxWidth?: () => number;
+  onWidthChange?: (width: number | null) => void;
 }
 
 export function WeekCalendar({
@@ -57,6 +81,9 @@ export function WeekCalendar({
   onPlace,
   expandedToolbar,
   onExpandedChange,
+  width,
+  maxWidth,
+  onWidthChange,
 }: WeekCalendarProps) {
   const [mobileDay, setMobileDay] = useState<Day>(() => (((new Date().getDay() + 6) % 7) as Day));
   /** Blocks as they look mid-drag; null when not dragging. */
@@ -69,6 +96,19 @@ export function WeekCalendar({
   const PX_PER_MIN = expanded ? fitPx : DEFAULT_PX_PER_MIN;
   const DAY_HEIGHT = 1440 * PX_PER_MIN;
   const hourPx = 60 * PX_PER_MIN;
+  /** Height of the scrolling hours area chosen by dragging the bottom edge; null = default. */
+  const [bodyHeight, setBodyHeight] = useState<number | null>(readStoredHeight);
+  const [resizing, setResizing] = useState<ResizeMode | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    try {
+      if (bodyHeight === null) window.localStorage.removeItem(HEIGHT_KEY);
+      else window.localStorage.setItem(HEIGHT_KEY, String(Math.round(bodyHeight)));
+    } catch {
+      /* storage unavailable: size just isn't remembered */
+    }
+  }, [bodyHeight]);
 
   const session = useRef<DragSession | null>(null);
   const suppressClick = useRef(false);
@@ -130,6 +170,66 @@ export function WeekCalendar({
       window.removeEventListener("keydown", onKey);
     };
   }, [expanded]);
+
+  /**
+   * Drag the bottom edge (y), right edge (x) or corner (xy) to resize. Dragging
+   * until the calendar fills the window (bottom edge at the window's bottom, at
+   * full width) switches to full screen.
+   */
+  function startResize(e: React.PointerEvent, mode: ResizeMode) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const body = scrollRefs.current[0];
+    const root = rootRef.current;
+    if (!body || !root) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startHeight = body.clientHeight;
+    const startWidth = root.getBoundingClientRect().width;
+    const savedHeight = bodyHeight;
+    const savedWidth = width ?? null;
+    const canResizeWidth = Boolean(onWidthChange && maxWidth) && window.innerWidth >= 1280;
+    setResizing(mode);
+    document.body.style.cursor = mode === "y" ? "ns-resize" : mode === "x" ? "ew-resize" : "nwse-resize";
+    document.body.style.userSelect = "none";
+
+    const finish = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      setResizing(null);
+    };
+    const onMove = (ev: PointerEvent) => {
+      let atMaxWidth = !canResizeWidth;
+      if (mode !== "y" && canResizeWidth) {
+        const max = maxWidth!();
+        const w = Math.max(MIN_CALENDAR_WIDTH, Math.min(max, startWidth + ev.clientX - startX));
+        onWidthChange!(w);
+        atMaxWidth = w >= max - 1;
+      } else if (canResizeWidth) {
+        atMaxWidth = startWidth >= maxWidth!() - 1;
+      }
+      if (mode !== "x") {
+        setBodyHeight(Math.max(MIN_BODY_HEIGHT, Math.min(MAX_BODY_HEIGHT, startHeight + ev.clientY - startY)));
+        // Filled the window: go full screen, and keep the pre-drag size for when it collapses.
+        if (ev.clientY >= window.innerHeight - FULLSCREEN_EDGE_PX && atMaxWidth) {
+          finish();
+          setBodyHeight(savedHeight);
+          if (canResizeWidth) onWidthChange!(savedWidth);
+          setExpanded(true);
+        }
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+  }
+
+  function resetSize() {
+    setBodyHeight(null);
+    onWidthChange?.(null);
+  }
 
   function dayUnder(clientX: number): Day | null {
     for (const { day, el } of columns.current.values()) {
@@ -335,7 +435,8 @@ export function WeekCalendar({
 
   return (
     <div
-      className={expanded ? "fixed inset-0 z-50 flex flex-col bg-white" : "rounded-xl border border-zinc-200 bg-white"}
+      ref={rootRef}
+      className={expanded ? "fixed inset-0 z-50 flex flex-col bg-white" : `relative rounded-xl border bg-white ${resizing ? "border-zinc-900" : "border-zinc-200"}`}
       role={expanded ? "dialog" : undefined}
       aria-modal={expanded || undefined}
       aria-label={expanded ? "Expanded calendar" : undefined}
@@ -366,7 +467,11 @@ export function WeekCalendar({
             </div>
           ))}
         </div>
-        <div ref={(el) => void (scrollRefs.current[0] = el)} className={expanded ? "min-h-0 flex-1 overflow-hidden" : "max-h-[65vh] overflow-y-auto"}>
+        <div
+          ref={(el) => void (scrollRefs.current[0] = el)}
+          className={expanded ? "min-h-0 flex-1 overflow-hidden" : bodyHeight ? "overflow-y-auto" : "max-h-[65vh] overflow-y-auto"}
+          style={!expanded && bodyHeight ? { height: bodyHeight } : undefined}
+        >
           <div className="grid grid-cols-[3rem_repeat(7,minmax(0,1fr))]">
             {gutter}
             {DAYS.map((d) => (
@@ -401,6 +506,49 @@ export function WeekCalendar({
       </div>
 
       <Legend />
+
+      {/* Resize handles (mouse/pen, md+). Double-click resets the size. */}
+      {!expanded && (
+        <>
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Drag to resize the calendar height"
+            title="Drag to make the calendar taller or shorter · double-click to reset"
+            onPointerDown={(e) => startResize(e, "y")}
+            onDoubleClick={resetSize}
+            className="group absolute inset-x-4 -bottom-1.5 z-30 hidden h-3 cursor-ns-resize items-center justify-center md:flex"
+          >
+            <span className={`h-1 w-12 rounded-full transition ${resizing === "y" || resizing === "xy" ? "bg-zinc-900" : "bg-zinc-300 group-hover:bg-zinc-500"}`} />
+          </div>
+          {onWidthChange && maxWidth && (
+            <>
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Drag to resize the calendar width"
+                title="Drag to make the calendar wider or narrower · double-click to reset"
+                onPointerDown={(e) => startResize(e, "x")}
+                onDoubleClick={resetSize}
+                className="group absolute inset-y-4 -right-1.5 z-30 hidden w-3 cursor-ew-resize items-center justify-center xl:flex"
+              >
+                <span className={`h-12 w-1 rounded-full transition ${resizing === "x" || resizing === "xy" ? "bg-zinc-900" : "bg-zinc-300 group-hover:bg-zinc-500"}`} />
+              </div>
+              <div
+                aria-label="Drag to resize the calendar"
+                title="Drag diagonally to resize · drag to the bottom-right of the window for full screen · double-click to reset"
+                onPointerDown={(e) => startResize(e, "xy")}
+                onDoubleClick={resetSize}
+                className="absolute -right-1.5 -bottom-1.5 z-40 hidden h-5 w-5 cursor-nwse-resize xl:block"
+              >
+                <svg viewBox="0 0 10 10" className={`absolute right-2 bottom-2 h-2.5 w-2.5 ${resizing === "xy" ? "text-zinc-900" : "text-zinc-400"}`} aria-hidden>
+                  <path d="M9 1 L1 9 M9 5 L5 9" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                </svg>
+              </div>
+            </>
+          )}
+        </>
+      )}
     </div>
   );
 }

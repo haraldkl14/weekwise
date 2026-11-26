@@ -7,7 +7,8 @@ import { deleteBlock, PaletteItem, paletteItems, placeItem, renameMatching, summ
 import { newId } from "@/lib/defaults";
 import { buildIcs, mondayOf } from "@/lib/ics";
 import type { GenerateErrorBody } from "@/lib/api";
-import { WeekCalendar } from "../WeekCalendar";
+import { MIN_CALENDAR_WIDTH, WeekCalendar } from "../WeekCalendar";
+import { usePersistentState } from "@/hooks/usePersistentState";
 import { BlockEditor } from "../BlockEditor";
 import { Alert, Button, Card, Field, inputClass } from "../ui";
 
@@ -52,6 +53,15 @@ export function ScheduleStep({
   const palette = useMemo(() => new Map(paletteItems(blocks, activities).map((p) => [p.key, p])), [blocks, activities]);
   const [placing, setPlacing] = useState<{ item: PaletteItem; byDrag: boolean } | null>(null);
   const calendarRef = useRef<HTMLDivElement>(null);
+  const layoutRef = useRef<HTMLDivElement>(null);
+  /** Calendar width chosen by dragging its right edge (wide screens only); null = default layout. */
+  const [calWidth, setCalWidth] = usePersistentState<number | null>(
+    "weekly-planner:v1:calendar-width",
+    () => null,
+    (v): v is number | null => v === null || (typeof v === "number" && v >= MIN_CALENDAR_WIDTH),
+  );
+  /** Widest the calendar may get: the side panel keeps at least 12rem. */
+  const maxCalendarWidth = () => Math.max(MIN_CALENDAR_WIDTH, (layoutRef.current?.clientWidth ?? 0) - 192 - 16);
   const listDrag = useRef<{ item: PaletteItem; x: number; y: number; moved: boolean } | null>(null);
 
   // Esc cancels placing.
@@ -201,8 +211,12 @@ export function ScheduleStep({
             )}
           </section>
 
-          <div className="grid gap-4 xl:grid-cols-[1fr_20rem]">
-            <div ref={calendarRef} className="flex scroll-mt-4 flex-col gap-2">
+          <div ref={layoutRef} className="flex flex-col gap-4 xl:flex-row xl:items-start">
+            <div
+              ref={calendarRef}
+              className={`flex min-w-0 scroll-mt-4 flex-col gap-2 ${calWidth ? "xl:w-[var(--cal-w)] xl:max-w-[calc(100%_-_13rem)] xl:flex-none" : "xl:flex-1"}`}
+              style={calWidth ? ({ "--cal-w": `${calWidth}px` } as React.CSSProperties) : undefined}
+            >
               <p className="text-xs text-zinc-500">
                 <span className="hidden md:inline">
                   The plan is yours to change: drag any block to move it, drag its top or bottom edge to change the start or end, click it to edit, or click
@@ -232,6 +246,9 @@ export function ScheduleStep({
                 placingByDrag={placing?.byDrag ?? false}
                 onPlace={place}
                 onExpandedChange={setCalendarExpanded}
+                width={calWidth}
+                maxWidth={maxCalendarWidth}
+                onWidthChange={setCalWidth}
                 expandedToolbar={
                   <Button variant="secondary" className="!py-1 text-xs" onClick={onUndo} disabled={!canUndo} title="Undo (Ctrl+Z)">
                     ↶ Undo
@@ -240,7 +257,8 @@ export function ScheduleStep({
               />
             </div>
 
-            <div className="flex flex-col gap-4">
+            {/* Side panel: fixed 20rem by default; shrinks (down to 12rem) when the calendar is widened. */}
+            <div className={`flex min-w-0 flex-col gap-4 ${calWidth ? "xl:min-w-48 xl:flex-1" : "xl:w-80 xl:flex-none"}`}>
               {editing && (
                 <>
                   {/* Bottom sheet on small screens, sidebar card on wide screens. */}
